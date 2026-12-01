@@ -220603,15 +220603,42 @@ _PATCH_READ_TIMEOUTS = {('patch','source'):90, ('patch','agents'):300,
     ('xdr','patch_vulnerabilities'):180, ('xdr','patch_native'):240}
 
 # Update synchronization: distinguish transport from provider failures, without changing other services.
+def _patch_private_transport():
+    # English edition: private transport for update synchronization only.
+    shared=globals().get('_grac_mw_private_transport')
+    if shared:return shared()
+    raw=(_grac_mw_os.getenv('TS_MIDDLEWARE_URL') or '').strip().rstrip('/')
+    proxy=(_grac_mw_os.getenv('TS_HTTP_PROXY') or '').strip().rstrip('/')
+    if not raw and not proxy:return None
+    try:
+        p=_grac_mw_urlsplit(raw);q=_grac_mw_urlsplit(proxy)
+        valid=(p.scheme=='https' and p.hostname and p.hostname.endswith('.ts.net')
+               and p.hostname!='.ts.net' and not p.username and not p.password
+               and not p.query and not p.fragment and not p.path
+               and 1<=(p.port or 443)<=65535
+               and q.scheme=='http' and q.hostname=='127.0.0.1' and q.port
+               and 1<=q.port<=65535 and not q.username and not q.password
+               and not q.path and not q.query and not q.fragment)
+    except ValueError:valid=False
+    if not valid:raise RuntimeError('Tailscale: configure valid TS_MIDDLEWARE_URL and TS_HTTP_PROXY.')
+    return raw,proxy
+
+
 def _patch_transport_info():
-    private_fn=globals().get('_grac_mw_private_transport')
-    private=private_fn() if private_fn else None
+    # Only this module may opt into the already configured public HTTPS URL.
+    # Never silently leave the private network; never change the provider/profile.
+    mode=(_grac_mw_os.getenv('GRAC_PATCH_TRANSPORT') or 'configured').strip().lower()
+    if mode not in ('configured','public'):raise RuntimeError('PATCH_TRANSPORT_CONFIGURATION')
+    if mode=='public':
+        base=_grac_mw_base();p=_grac_mw_urlsplit(base)
+        if p.scheme!='https' or p.hostname in ('localhost','127.0.0.1','::1') or p.hostname.endswith('.ts.net'):
+            raise RuntimeError('PATCH_PUBLIC_HTTPS_REQUIRED')
+        return 'HTTPS-public',base
+    private=_patch_private_transport()
     base=private[0] if private else _grac_mw_base()
     parsed=_grac_mw_urlsplit(base)
     if _grac_mw_os.getenv('RENDER') and parsed.hostname in ('127.0.0.1','localhost','::1'):
         raise RuntimeError('RENDER_MIDDLEWARE_LOOPBACK')
-    if not private_fn and (_grac_mw_os.getenv('TS_MIDDLEWARE_URL') or _grac_mw_os.getenv('TS_HTTP_PROXY')):
-        raise RuntimeError('PRIVATE_TRANSPORT_NOT_AVAILABLE_IN_THIS_EDITION')
     return ('Tailscale' if private else ('local' if parsed.hostname in ('127.0.0.1','localhost','::1') else 'HTTPS')),base
 
 
@@ -220627,7 +220654,7 @@ def _patch_read_error_code(exc):
         return 'MW_HTTP_'+str(exc.response.status_code)
     if isinstance(exc,RuntimeError):
         msg=str(exc).strip().lower()
-        if msg in ('render_middleware_loopback','private_transport_not_available_in_this_edition'):
+        if msg in ('render_middleware_loopback','private_transport_not_available_in_this_edition','patch_transport_configuration','patch_public_https_required'):
             return msg.upper()
         if msg.startswith('tailscale:'):return 'TAILSCALE_CONFIGURATION'
         if msg.startswith('proveedor externo no respondió:') or msg.startswith('external provider did not respond:'):
@@ -220645,13 +220672,33 @@ def _patch_read_error_code(exc):
 
 def _patch_mw_request(method,path,timeout,params=None):
     transport,base=_patch_transport_info()
-    headers=_grac_mw_headers('patch' if params is None else params['service'])
+    service='patch' if params is None else params['service']
+    # Build auth for the chosen transport, not the global one. Preserve TLS
+    # verification, avoid ambient proxies and do not send CF tokens into Tailscale.
+    if transport in ('Tailscale','HTTPS-public'):
+        headers={'Authorization':'Bearer '+_grac_mw_api_key(),
+                 'X-GRAC-Provider':_grac_mw_provider(service),
+                 'X-GRAC-Profile':_grac_mw_profile(service)}
+        if transport=='HTTPS-public' and _grac_mw_os.getenv('CF_ACCESS_CLIENT_ID') and _grac_mw_os.getenv('CF_ACCESS_CLIENT_SECRET'):
+            headers['CF-Access-Client-Id']=_grac_mw_os.getenv('CF_ACCESS_CLIENT_ID')
+            headers['CF-Access-Client-Secret']=_grac_mw_os.getenv('CF_ACCESS_CLIENT_SECRET')
+    else:headers=_grac_mw_headers(service)
     if params is not None:headers['X-GRAC-Provider']=params['provider']
-    # Use the existing authenticated transport; no public fallback from Tailscale.
     kwargs={'headers':headers,'timeout':(20,timeout),'allow_redirects':False}
     if params is not None:kwargs['json']=params
-    requester=globals().get('_grac_mw_api_request',_grac_mw_requests.request)
-    with requester(method,base+path,**kwargs) as response:
+    if transport in ('Tailscale','HTTPS-public'):
+        with _grac_mw_requests.Session() as client:
+            client.trust_env=False
+            kwargs['verify']=True
+            if transport=='Tailscale':
+                private=_patch_private_transport()
+                if not private or private[0]!=base:raise RuntimeError('PATCH_TRANSPORT_CONFIGURATION')
+                kwargs['proxies']={'http':private[1],'https':private[1]}
+            response=client.request(method,base+path,**kwargs)
+    else:
+        requester=globals().get('_grac_mw_api_request',_grac_mw_requests.request)
+        response=requester(method,base+path,**kwargs)
+    with response:
         if 300<=response.status_code<400:raise RuntimeError('MW_REDIRECT')
         try:parsed=response.json()
         except ValueError:
@@ -220668,15 +220715,6 @@ def _patch_mw_request(method,path,timeout,params=None):
                 response.raise_for_status()
             raise RuntimeError('MW_INVALID_RESPONSE')
         return parsed
-
-
-def _patch_mw_preflight():
-    transport,_=_patch_transport_info()
-    started=_grac_mw_time.monotonic()
-    result=_patch_mw_request('GET','/v1/providers',25)
-    if not isinstance(result.get('providers'),dict):raise RuntimeError('MW_INVALID_RESPONSE')
-    app.logger.info('Update synchronization: %s /v1/providers OK in %.1fs',transport,_grac_mw_time.monotonic()-started)
-    return transport
 
 
 def _patch_mw_read(service,operation,params):
@@ -221082,12 +221120,12 @@ def _patch_external_agent(a,source):
     return errors
 
 def _patch_sync_worker(run,local_base):
-    phase='Middleware /v1/providers';transport='unresolved'
+    phase='patch/source';transport='unresolved'
     try:
         with app.test_request_context('/',base_url=local_base):
             transport,_=_patch_transport_info()
-            _patch_mw_preflight()
-            phase='patch/source'
+            # The authenticated source operation is the actual connectivity check.
+            # Do not block synchronization on the unrelated provider catalogue.
             source=_patch_mw_read('patch','source',{})
             if not isinstance(source,dict) or not source.get('scope') or not source.get('label'):raise RuntimeError('PATCH_SOURCE_UNAVAILABLE')
             legacy=source.get('legacy') is True;scope=str(source['scope'])
@@ -221209,7 +221247,7 @@ def grac_patch_sync():
     return_mode=request.form.get('return_mode','requeridos')
     if return_mode not in ('instalados','requeridos','seguimiento'):return_mode='requeridos'
     back=_patch_asset_url(return_mode,request.form.get('agent_id','')[:80])
-    try:globals().get('_grac_mw_api_base',_grac_mw_base)();_grac_mw_api_key()
+    try:_patch_transport_info();_grac_mw_api_key()
     except Exception:flash(_patch_tr('Configure y guarde la conexión al Middleware antes de sincronizar.','Configure and save the Middleware connection before synchronizing.'),'warning');return redirect(back)
     if not _PATCH_LOCK.acquire(blocking=False):flash(_patch_tr('Sincronización en curso.','Synchronization in progress.'),'warning');return redirect(back)
     try:
