@@ -220597,8 +220597,50 @@ def _patch_os(a):
     s=' '.join(str(raw.get(k) or '') for k in ('name','platform','uname','version')).lower()
     family='Windows' if 'windows' in s else 'macOS' if any(x in s for x in ('darwin','macos','mac os','os x','mac_server')) else 'Linux' if any(x in s for x in ('linux','ubuntu','debian','kali','red hat','rhel','fedora','centos','rocky','almalinux','suse','oracle')) else 'Unknown'
     return family,_patch_string(raw.get('version') or raw.get('name'))
+# Web/Render: bounded retries exclusively for read-only update inventory calls.
+_PATCH_READ_TIMEOUTS = {('patch','source'):90, ('patch','agents'):300,
+    ('patch','snapshot'):300, ('xdr','get'):180,
+    ('xdr','patch_vulnerabilities'):180, ('xdr','patch_native'):240}
+
+def _patch_read_error_code(exc):
+    if isinstance(exc, _grac_mw_requests.exceptions.Timeout):
+        return type(exc).__name__
+    if isinstance(exc, _grac_mw_requests.exceptions.HTTPError):
+        response=exc.response
+        if response is not None:return 'HTTP '+str(response.status_code)
+    # Middleware wraps provider transport errors in a JSON error message.
+    if isinstance(exc,RuntimeError):
+        msg=str(exc).strip().lower()
+        if msg in ('proveedor externo no respondió: readtimeout',
+                   'proveedor externo no respondió: connecttimeout',
+                   'proveedor externo no respondió: timeout',
+                   'readtimeout','connecttimeout','timeout'):
+            return 'UPSTREAM_TIMEOUT'
+        if msg in ('middleware http 502','middleware http 503',
+                   'middleware http 504','middleware http 524'):
+            return 'HTTP '+msg.rsplit(' ',1)[-1]
+    return _patch_diagnostic(exc)
+
+def _patch_mw_read(service,operation,params):
+    key=(service,operation)
+    if key not in _PATCH_READ_TIMEOUTS:raise ValueError('PATCH_READ_OPERATION_NOT_ALLOWED')
+    timeout=_PATCH_READ_TIMEOUTS[key]
+    for attempt in (1,2):
+        started=_grac_mw_time.monotonic()
+        try:
+            result=_grac_mw_execute(service,operation,params,read_timeout=timeout)
+            app.logger.info('Update synchronization %s/%s: OK in %.1fs (attempt %d)',service,operation,_grac_mw_time.monotonic()-started,attempt)
+            return result
+        except Exception as exc:
+            code=_patch_read_error_code(exc)
+            transient=(isinstance(exc,_grac_mw_requests.exceptions.Timeout) or
+                code in ('UPSTREAM_TIMEOUT','HTTP 502','HTTP 503','HTTP 504','HTTP 524'))
+            app.logger.warning('Update synchronization %s/%s: %s after %.1fs (attempt %d/2, read timeout %ss)',service,operation,code,_grac_mw_time.monotonic()-started,attempt,timeout)
+            if not transient or attempt==2:raise
+            _grac_mw_time.sleep(2)
+
 def _patch_api_get(path,query):
-    result=_grac_mw_execute('xdr','get',{'path':path,'query':query})
+    result=_patch_mw_read('xdr','get',{'path':path,'query':query})
     d=result.get('data',result) if isinstance(result,dict) else None
     if not isinstance(d,dict) or not isinstance(d.get('affected_items'),list) or d.get('total_failed_items',0):raise RuntimeError('WAZUH_INCOMPLETE_API')
     return d
@@ -220660,12 +220702,12 @@ def _patch_sync_agent(a):
     if str(a.get('status','')).lower()!='active':return []
     # The fixed Middleware operations read only approved indices. No agent commands.
     try:
-        v=_grac_mw_execute('xdr','patch_vulnerabilities',{'agent_id':aid})
+        v=_patch_mw_read('xdr','patch_vulnerabilities',{'agent_id':aid})
         if not isinstance(v,dict) or v.get('complete') is not True or not isinstance(v.get('rows'),list):raise RuntimeError('INCOMPLETE_CVE_SNAPSHOT')
         _patch_store_snapshot(aid,'cve',v['rows'],now)
     except Exception as exc:errors.append('CVE: '+_patch_diagnostic(exc));app.logger.warning('Patch CVE agent %s: %s',aid,type(exc).__name__)
     try:
-        n=_grac_mw_execute('xdr','patch_native',{'agent_id':aid},read_timeout=125)
+        n=_patch_mw_read('xdr','patch_native',{'agent_id':aid})
         if not isinstance(n,dict) or not n.get('collected_at'):raise RuntimeError('NO_NATIVE_SNAPSHOT')
         stamp=n['collected_at']
         if not _patch_fresh(stamp):raise RuntimeError('STALE_NATIVE_SNAPSHOT')
@@ -220960,7 +221002,7 @@ def _patch_external_agent(a,source):
     with _patch_db() as c:
         c.execute('''INSERT INTO patch_agents(id,name,os,version,status,seen,source_scope,source_label,external_id) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,os=excluded.os,version=excluded.version,status=excluded.status,seen=excluded.seen,source_scope=excluded.source_scope,source_label=excluded.source_label,external_id=excluded.external_id''',(aid,_patch_string(a.get('name') or raw_id),family,version,status,now,scope,source['label'],raw_id))
     try:
-        snap=_grac_mw_execute('patch','snapshot',{'scope':scope,'agent':a},read_timeout=180)
+        snap=_patch_mw_read('patch','snapshot',{'scope':scope,'agent':a})
         if not isinstance(snap,dict) or snap.get('scope')!=scope or str(snap.get('agent_id'))!=raw_id:raise RuntimeError('PATCH_SOURCE_MISMATCH')
         stamp=snap.get('collected_at');fresh=_patch_fresh(stamp) if stamp else False
         for kind,key,flag in [('native','pending','pending_complete'),('installed','installed','installed_complete'),('cve','cves','cve_complete')]:
@@ -220979,29 +221021,35 @@ def _patch_external_agent(a,source):
     return errors
 
 def _patch_sync_worker(run,local_base):
+    phase='patch/source'
     try:
         with app.test_request_context('/',base_url=local_base):
-            source=_grac_mw_execute('patch','source',{},read_timeout=30)
+            source=_patch_mw_read('patch','source',{})
             if not isinstance(source,dict) or not source.get('scope') or not source.get('label'):raise RuntimeError('PATCH_SOURCE_UNAVAILABLE')
             legacy=source.get('legacy') is True;scope=str(source['scope'])
             if legacy:
                 if _grac_mw_provider('xdr')!='wazuh':raise RuntimeError('WAZUH_PROFILE_REQUIRED')
+                phase='xdr/get /agents'
                 agents=_patch_agents_fetch();ids={str(a['id']) for a in agents}
             else:
-                d=_grac_mw_execute('patch','agents',{'scope':scope},read_timeout=240)
+                phase='patch/agents'
+                d=_patch_mw_read('patch','agents',{'scope':scope})
                 if not isinstance(d,dict) or d.get('scope')!=scope or not isinstance(d.get('agents'),list):raise RuntimeError('PATCH_ENDPOINTS_INCOMPLETE')
                 agents=d['agents'];ids={_patch_hash(scope,str(a['id'])) for a in agents}
                 if len(ids)!=len(agents):raise RuntimeError('PATCH_DUPLICATE_ENDPOINTS')
             failed=0
+            phase='inventory/scope'
             # Keep previous source's DB records and AI reports; scope is switched only on successful enumeration.
             with _patch_db() as c:
                 c.execute('INSERT OR REPLACE INTO patch_source_active VALUES(1,?,?)',(scope,source['label']))
                 c.execute("UPDATE patch_agents SET status='out_of_scope' WHERE source_scope<>?",(scope,))
                 for old in c.execute('SELECT id FROM patch_agents WHERE source_scope=?',(scope,)).fetchall():
                     if old['id'] not in ids:c.execute("UPDATE patch_agents SET status='not_returned' WHERE id=?",(old['id'],))
+            phase='inventory/agent snapshots'
             for a in agents:
                 if (_patch_sync_agent(a) if legacy else _patch_external_agent(a,source)):failed+=1
                 db.session.remove()
+            phase='inventory/summary'
             a,i,*_= _patch_data();s=_patch_stats(a,i)[-1]
             with _patch_db() as c:
                 c.execute('INSERT OR REPLACE INTO patch_history_sources VALUES(?,?,?,?,?,?,?)',(scope,_patch_now()[:10],s['total'],s['evaluated'],s['compliant'],s['pending'],s['overdue']))
@@ -221009,8 +221057,10 @@ def _patch_sync_worker(run,local_base):
             _patch_alert_evaluate(send_emails=False)
     except Exception as exc:
         with app.app_context():
-            app.logger.warning('Patch synchronization: %s',type(exc).__name__)
-            with _patch_db() as c:c.execute('UPDATE patch_runs SET finished=?,status=?,detail=? WHERE id=?',(_patch_now(),'error',type(exc).__name__,run))
+            code=_patch_read_error_code(exc)
+            detail=phase+' | '+code
+            app.logger.warning('Update synchronization failed: %s',detail)
+            with _patch_db() as c:c.execute('UPDATE patch_runs SET finished=?,status=?,detail=? WHERE id=?',(_patch_now(),'error',detail,run))
     finally:_PATCH_LOCK.release()
 
 _PATCH_ACTIONS_STYLE = '<style id="grac-patch-actions-style">\n/* Same blue action standard as the corporate GRAC matrices, scoped to Patch Governance. */\n.grac-patch-ui table th.grac-patch-actions,\n.grac-patch-ui table td.grac-patch-actions {\n  text-align:center !important;\n  vertical-align:middle !important;\n  min-width:190px !important;\n}\n.grac-patch-ui .grac-patch-button,\n.grac-patch-ui table td.grac-patch-actions :is(a.btn,button.btn,button.gw-detail-action) {\n  display:inline-flex !important;align-items:center !important;justify-content:center !important;\n  gap:6px !important;box-sizing:border-box !important;vertical-align:middle !important;\n  background:linear-gradient(180deg,#4196ed 0%,#287ed8 55%,#1967c4 100%) !important;\n  color:#fff !important;-webkit-text-fill-color:#fff !important;\n  border:1px solid #236ac0 !important;border-radius:6px !important;\n  font-family:inherit !important;font-size:12px !important;font-weight:650 !important;\n  line-height:1.2 !important;min-height:34px !important;height:auto !important;\n  padding:6px 10px !important;max-width:100% !important;white-space:normal !important;\n  text-align:center !important;text-decoration:none !important;text-shadow:none !important;\n  box-shadow:inset 0 1px 0 #ffffff24,0 1px 3px #0f40751a !important;\n}\n.grac-patch-ui table td.grac-patch-actions :is(a.btn,button.btn,button.gw-detail-action) {\n  width:190px !important;min-width:0 !important;margin:3px auto !important;\n  float:none !important;overflow-wrap:anywhere !important;\n}\n.grac-patch-ui .grac-patch-button:hover:not(:disabled),\n.grac-patch-ui table td.grac-patch-actions :is(a.btn,button.btn,button.gw-detail-action):hover:not(:disabled) {\n  background:linear-gradient(180deg,#3289e4,#185db6) !important;border-color:#1758a9 !important;\n}\n.grac-patch-ui .grac-patch-button:focus-visible,\n.grac-patch-ui table td.grac-patch-actions :is(a.btn,button.btn,button.gw-detail-action):focus-visible {\n  outline:3px solid #92bdf7 !important;outline-offset:2px !important;\n}\n@media(max-width:600px){\n  .grac-patch-ui table :is(th,td).grac-patch-actions {min-width:155px !important;}\n  .grac-patch-ui table td.grac-patch-actions :is(a.btn,button.btn,button.gw-detail-action) {width:160px !important;max-width:100% !important;}\n}\n/* Match the global action column: separate, centered, vertically stacked controls.\n   Higher specificity than the global .gw-action rules, including quick view. */\nbody.grac-workspace .grac-patch-ui table td.grac-patch-actions.grac-standard-action-cell {\n  display:table-cell !important;\n  width:204px !important;\n  min-width:204px !important;\n  text-align:center !important;\n  vertical-align:middle !important;\n}\nbody.grac-workspace .grac-patch-ui table td.grac-patch-actions.grac-standard-action-cell > :is(a.btn,button.btn,button.gw-detail-action),\nbody.grac-workspace .grac-patch-ui table td.grac-patch-actions.grac-standard-action-cell > .grac-standard-action-control.gw-action {\n  display:flex !important;\n  width:190px !important;\n  min-width:0 !important;\n  max-width:100% !important;\n  margin:3px auto !important;\n  float:none !important;\n}\nbody.grac-workspace .grac-patch-ui table td.grac-patch-actions.grac-standard-action-cell > :is(a.btn,button.btn,button.gw-detail-action) + :is(a.btn,button.btn,button.gw-detail-action) {\n  margin-top:6px !important;\n}\n@media(max-width:600px){\n  body.grac-workspace .grac-patch-ui table td.grac-patch-actions.grac-standard-action-cell {width:174px !important;min-width:174px !important;}\n  body.grac-workspace .grac-patch-ui table td.grac-patch-actions.grac-standard-action-cell > :is(a.btn,button.btn,button.gw-detail-action),\n  body.grac-workspace .grac-patch-ui table td.grac-patch-actions.grac-standard-action-cell > .grac-standard-action-control.gw-action {width:160px !important;}\n}\n</style>'
