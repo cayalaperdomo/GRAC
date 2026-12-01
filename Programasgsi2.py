@@ -220602,40 +220602,101 @@ _PATCH_READ_TIMEOUTS = {('patch','source'):90, ('patch','agents'):300,
     ('patch','snapshot'):300, ('xdr','get'):180,
     ('xdr','patch_vulnerabilities'):180, ('xdr','patch_native'):240}
 
+# Update synchronization: distinguish transport from provider failures, without changing other services.
+def _patch_transport_info():
+    private_fn=globals().get('_grac_mw_private_transport')
+    private=private_fn() if private_fn else None
+    base=private[0] if private else _grac_mw_base()
+    parsed=_grac_mw_urlsplit(base)
+    if _grac_mw_os.getenv('RENDER') and parsed.hostname in ('127.0.0.1','localhost','::1'):
+        raise RuntimeError('RENDER_MIDDLEWARE_LOOPBACK')
+    if not private_fn and (_grac_mw_os.getenv('TS_MIDDLEWARE_URL') or _grac_mw_os.getenv('TS_HTTP_PROXY')):
+        raise RuntimeError('PRIVATE_TRANSPORT_NOT_AVAILABLE_IN_THIS_EDITION')
+    return ('Tailscale' if private else ('local' if parsed.hostname in ('127.0.0.1','localhost','::1') else 'HTTPS')),base
+
+
 def _patch_read_error_code(exc):
-    if isinstance(exc, _grac_mw_requests.exceptions.Timeout):
-        return type(exc).__name__
-    if isinstance(exc, _grac_mw_requests.exceptions.HTTPError):
-        response=exc.response
-        if response is not None:return 'HTTP '+str(response.status_code)
-    # Middleware wraps provider transport errors in a JSON error message.
+    errors=_grac_mw_requests.exceptions
+    if isinstance(exc,errors.ProxyError):return 'MW_PROXY_CONNECTION'
+    if isinstance(exc,errors.SSLError):return 'MW_TLS_CERTIFICATE'
+    if isinstance(exc,errors.ConnectTimeout):return 'MW_CONNECT_TIMEOUT'
+    if isinstance(exc,errors.ReadTimeout):return 'MW_READ_TIMEOUT'
+    if isinstance(exc,errors.Timeout):return 'MW_TIMEOUT'
+    if isinstance(exc,errors.ConnectionError):return 'MW_CONNECTION_ERROR'
+    if isinstance(exc,errors.HTTPError) and exc.response is not None:
+        return 'MW_HTTP_'+str(exc.response.status_code)
     if isinstance(exc,RuntimeError):
         msg=str(exc).strip().lower()
-        if msg in ('proveedor externo no respondió: readtimeout',
-                   'proveedor externo no respondió: connecttimeout',
-                   'proveedor externo no respondió: timeout',
-                   'readtimeout','connecttimeout','timeout'):
-            return 'UPSTREAM_TIMEOUT'
-        if msg in ('middleware http 502','middleware http 503',
-                   'middleware http 504','middleware http 524'):
-            return 'HTTP '+msg.rsplit(' ',1)[-1]
+        if msg in ('render_middleware_loopback','private_transport_not_available_in_this_edition'):
+            return msg.upper()
+        if msg.startswith('tailscale:'):return 'TAILSCALE_CONFIGURATION'
+        if msg.startswith('proveedor externo no respondió:') or msg.startswith('external provider did not respond:'):
+            if 'timeout' in msg:return 'PROVIDER_TIMEOUT'
+            if 'ssl' in msg:return 'PROVIDER_TLS_ERROR'
+            if 'connection' in msg:return 'PROVIDER_CONNECTION_ERROR'
+            return 'PROVIDER_REQUEST_ERROR'
+        if msg.startswith('middleware http ') and msg.rsplit(' ',1)[-1].isdigit():
+            return 'MW_HTTP_'+msg.rsplit(' ',1)[-1]
+        if msg=='mw_invalid_response':return 'MW_INVALID_RESPONSE'
+        if msg=='mw_redirect':return 'MW_REDIRECT'
+        if 'redirección' in msg or 'redirect' in msg:return 'MW_REDIRECT'
     return _patch_diagnostic(exc)
+
+
+def _patch_mw_request(method,path,timeout,params=None):
+    transport,base=_patch_transport_info()
+    headers=_grac_mw_headers('patch' if params is None else params['service'])
+    if params is not None:headers['X-GRAC-Provider']=params['provider']
+    # Use the existing authenticated transport; no public fallback from Tailscale.
+    kwargs={'headers':headers,'timeout':(20,timeout),'allow_redirects':False}
+    if params is not None:kwargs['json']=params
+    requester=globals().get('_grac_mw_api_request',_grac_mw_requests.request)
+    with requester(method,base+path,**kwargs) as response:
+        if 300<=response.status_code<400:raise RuntimeError('MW_REDIRECT')
+        try:parsed=response.json()
+        except ValueError:
+            response.raise_for_status()
+            raise RuntimeError('MW_INVALID_RESPONSE')
+        if not response.ok or not isinstance(parsed,dict) or parsed.get('ok') is not True:
+            detail=parsed.get('error') if isinstance(parsed,dict) else None
+            # Preserve upstream timeout diagnostics, otherwise retain actual HTTP status.
+            if detail and (str(detail).lower().startswith(('proveedor externo no respondió:','external provider did not respond:')) or response.ok):
+                raise RuntimeError(str(detail)[:500])
+            if not response.ok:
+                if detail and response.status_code==502 and not str(detail).lower().startswith('middleware http'):
+                    raise RuntimeError(str(detail)[:500])
+                response.raise_for_status()
+            raise RuntimeError('MW_INVALID_RESPONSE')
+        return parsed
+
+
+def _patch_mw_preflight():
+    transport,_=_patch_transport_info()
+    started=_grac_mw_time.monotonic()
+    result=_patch_mw_request('GET','/v1/providers',25)
+    if not isinstance(result.get('providers'),dict):raise RuntimeError('MW_INVALID_RESPONSE')
+    app.logger.info('Update synchronization: %s /v1/providers OK in %.1fs',transport,_grac_mw_time.monotonic()-started)
+    return transport
+
 
 def _patch_mw_read(service,operation,params):
     key=(service,operation)
     if key not in _PATCH_READ_TIMEOUTS:raise ValueError('PATCH_READ_OPERATION_NOT_ALLOWED')
     timeout=_PATCH_READ_TIMEOUTS[key]
+    payload={'service':service,'provider':_grac_mw_provider(service),'profile':_grac_mw_profile(service),'operation':operation,'params':params or {}}
+    transport,_=_patch_transport_info()
     for attempt in (1,2):
         started=_grac_mw_time.monotonic()
         try:
-            result=_grac_mw_execute(service,operation,params,read_timeout=timeout)
-            app.logger.info('Update synchronization %s/%s: OK in %.1fs (attempt %d)',service,operation,_grac_mw_time.monotonic()-started,attempt)
+            result=_patch_mw_request('POST','/v1/execute',timeout,payload).get('data')
+            app.logger.info('Update synchronization %s %s/%s: OK in %.1fs (attempt %d)',transport,service,operation,_grac_mw_time.monotonic()-started,attempt)
             return result
         except Exception as exc:
             code=_patch_read_error_code(exc)
-            transient=(isinstance(exc,_grac_mw_requests.exceptions.Timeout) or
-                code in ('UPSTREAM_TIMEOUT','HTTP 502','HTTP 503','HTTP 504','HTTP 524'))
-            app.logger.warning('Update synchronization %s/%s: %s after %.1fs (attempt %d/2, read timeout %ss)',service,operation,code,_grac_mw_time.monotonic()-started,attempt,timeout)
+            elapsed=_grac_mw_time.monotonic()-started
+            app.logger.warning('Update synchronization %s %s/%s: %s after %.1fs (attempt %d/2, read timeout %ss)',transport,service,operation,code,elapsed,attempt,timeout)
+            # Retry only a short transient connection failure, not a long-running upstream query.
+            transient=code in ('MW_CONNECT_TIMEOUT','MW_CONNECTION_ERROR','MW_READ_TIMEOUT','MW_PROXY_CONNECTION','MW_HTTP_502','MW_HTTP_503','MW_HTTP_504') and elapsed<30
             if not transient or attempt==2:raise
             _grac_mw_time.sleep(2)
 
@@ -220705,7 +220766,7 @@ def _patch_sync_agent(a):
         v=_patch_mw_read('xdr','patch_vulnerabilities',{'agent_id':aid})
         if not isinstance(v,dict) or v.get('complete') is not True or not isinstance(v.get('rows'),list):raise RuntimeError('INCOMPLETE_CVE_SNAPSHOT')
         _patch_store_snapshot(aid,'cve',v['rows'],now)
-    except Exception as exc:errors.append('CVE: '+_patch_diagnostic(exc));app.logger.warning('Patch CVE agent %s: %s',aid,type(exc).__name__)
+    except Exception as exc:errors.append('CVE: '+_patch_read_error_code(exc));app.logger.warning('Patch CVE agent %s: %s',aid,type(exc).__name__)
     try:
         n=_patch_mw_read('xdr','patch_native',{'agent_id':aid})
         if not isinstance(n,dict) or not n.get('collected_at'):raise RuntimeError('NO_NATIVE_SNAPSHOT')
@@ -220715,7 +220776,7 @@ def _patch_sync_agent(a):
         else:errors.append('Native pending: incomplete')
         if n.get('installed_complete') is True:_patch_store_snapshot(aid,'installed',n['installed'],stamp)
         else:errors.append('Native installed: incomplete')
-    except Exception as exc:errors.append('Native: '+_patch_diagnostic(exc));app.logger.warning('Patch native agent %s: %s',aid,type(exc).__name__)
+    except Exception as exc:errors.append('Native: '+_patch_read_error_code(exc));app.logger.warning('Patch native agent %s: %s',aid,type(exc).__name__)
     if family=='Windows':
         try:
             offset=0;hotfix=[]
@@ -220724,7 +220785,7 @@ def _patch_sync_agent(a):
                 if offset>=int(d.get('total_affected_items',offset)):break
                 if not batch or offset>10000:raise RuntimeError('HOTFIX_LIMIT')
             if hotfix:_patch_store_snapshot(aid,'installed',hotfix,now)
-        except Exception as exc:errors.append('KB: '+type(exc).__name__)
+        except Exception as exc:errors.append('KB: '+_patch_read_error_code(exc))
     with _patch_db() as c:c.execute('UPDATE patch_agents SET error=? WHERE id=?',('; '.join(errors),aid))
     return errors
 
@@ -221016,14 +221077,17 @@ def _patch_external_agent(a,source):
                 if not complete:errors.append({'native':'Native pending','installed':'Installed','cve':'CVE'}[kind]+': incomplete / unavailable')
             except Exception as exc:errors.append({'native':'Native','installed':'Installed','cve':'CVE'}[kind]+': '+type(exc).__name__)
         for diagnostic in snap.get('diagnostics') or []:errors.append(_patch_string(diagnostic,150))
-    except Exception as exc:errors.append('Native: '+type(exc).__name__);errors.append('CVE: unavailable')
+    except Exception as exc:errors.append('Native: '+_patch_read_error_code(exc));errors.append('CVE: unavailable')
     with _patch_db() as c:c.execute('UPDATE patch_agents SET error=? WHERE id=?',('; '.join(errors),aid))
     return errors
 
 def _patch_sync_worker(run,local_base):
-    phase='patch/source'
+    phase='Middleware /v1/providers';transport='unresolved'
     try:
         with app.test_request_context('/',base_url=local_base):
+            transport,_=_patch_transport_info()
+            _patch_mw_preflight()
+            phase='patch/source'
             source=_patch_mw_read('patch','source',{})
             if not isinstance(source,dict) or not source.get('scope') or not source.get('label'):raise RuntimeError('PATCH_SOURCE_UNAVAILABLE')
             legacy=source.get('legacy') is True;scope=str(source['scope'])
@@ -221037,7 +221101,7 @@ def _patch_sync_worker(run,local_base):
                 if not isinstance(d,dict) or d.get('scope')!=scope or not isinstance(d.get('agents'),list):raise RuntimeError('PATCH_ENDPOINTS_INCOMPLETE')
                 agents=d['agents'];ids={_patch_hash(scope,str(a['id'])) for a in agents}
                 if len(ids)!=len(agents):raise RuntimeError('PATCH_DUPLICATE_ENDPOINTS')
-            failed=0
+            failed=0;diagnostics=[]
             phase='inventory/scope'
             # Keep previous source's DB records and AI reports; scope is switched only on successful enumeration.
             with _patch_db() as c:
@@ -221047,18 +221111,21 @@ def _patch_sync_worker(run,local_base):
                     if old['id'] not in ids:c.execute("UPDATE patch_agents SET status='not_returned' WHERE id=?",(old['id'],))
             phase='inventory/agent snapshots'
             for a in agents:
-                if (_patch_sync_agent(a) if legacy else _patch_external_agent(a,source)):failed+=1
+                agent_errors=(_patch_sync_agent(a) if legacy else _patch_external_agent(a,source))
+                if agent_errors:
+                    failed+=1
+                    if len(diagnostics)<8:diagnostics.append(_patch_string(a.get('id'),40)+': '+_patch_string('; '.join(agent_errors),180))
                 db.session.remove()
             phase='inventory/summary'
             a,i,*_= _patch_data();s=_patch_stats(a,i)[-1]
             with _patch_db() as c:
                 c.execute('INSERT OR REPLACE INTO patch_history_sources VALUES(?,?,?,?,?,?,?)',(scope,_patch_now()[:10],s['total'],s['evaluated'],s['compliant'],s['pending'],s['overdue']))
-                c.execute('UPDATE patch_runs SET finished=?,status=?,detail=? WHERE id=?',(_patch_now(),'partial' if failed else 'completed',f'{source["label"]} | Agents: {len(agents)}; partial: {failed}',run))
+                c.execute('UPDATE patch_runs SET finished=?,status=?,detail=? WHERE id=?',(_patch_now(),'partial' if failed else 'completed',f'{source["label"]} | {transport} | Agents: {len(agents)}; partial: {failed}'+(' | '+' | '.join(diagnostics) if diagnostics else ''),run))
             _patch_alert_evaluate(send_emails=False)
     except Exception as exc:
         with app.app_context():
             code=_patch_read_error_code(exc)
-            detail=phase+' | '+code
+            detail=transport+' | '+phase+' | '+code
             app.logger.warning('Update synchronization failed: %s',detail)
             with _patch_db() as c:c.execute('UPDATE patch_runs SET finished=?,status=?,detail=? WHERE id=?',(_patch_now(),'error',detail,run))
     finally:_PATCH_LOCK.release()
